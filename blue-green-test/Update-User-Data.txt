@@ -1,0 +1,109 @@
+#!/bin/bash -xe
+
+exec > >(tee /var/log/user-data.log|logger -t user-data -s 2>/dev/console) 2>&1
+
+dnf update -y
+dnf install -y httpd ruby jq
+
+systemctl enable httpd
+systemctl start httpd
+echo "Hello from AL2023" > /var/www/html/index.html
+
+# Get IMDSv2 token
+TOKEN=$(curl -X PUT "http://169.254.169.254/latest/api/token" \
+  -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+
+REGION=$(curl -H "X-aws-ec2-metadata-token: $TOKEN" -s \
+  http://169.254.169.254/latest/dynamic/instance-identity/document \
+  | jq -r .region)
+
+cd /tmp
+curl -O https://aws-codedeploy-${REGION}.s3.amazonaws.com/latest/install
+chmod +x install
+./install auto
+
+systemctl enable codedeploy-agent
+systemctl start codedeploy-agent
+
+
+
+###############################################################################################################################################
+
+#!/bin/bash -xe
+
+exec > >(tee /var/log/user-data.log | logger -t user-data -s 2>/dev/console) 2>&1
+
+AUTOUPDATE=false
+
+############################################
+# Detect Amazon Linux version
+############################################
+if [ -f /etc/os-release ]; then
+  . /etc/os-release
+else
+  echo "Cannot detect OS"
+  exit 1
+fi
+
+if [[ "$ID" == "amzn" && "$VERSION_ID" == "2" ]]; then
+  echo "Amazon Linux 2 detected"
+  PKG_MGR="yum"
+  RUBY_PKG="ruby"
+elif [[ "$ID" == "amzn" && "$VERSION_ID" == "2023" ]]; then
+  echo "Amazon Linux 2023 detected"
+  PKG_MGR="dnf"
+  RUBY_PKG="ruby"
+else
+  echo "Unsupported Amazon Linux version"
+  exit 1
+fi
+
+############################################
+# Base packages
+############################################
+$PKG_MGR update -y
+$PKG_MGR install -y httpd jq $RUBY_PKG curl
+
+############################################
+# Apache test page
+############################################
+systemctl enable httpd
+systemctl start httpd
+echo "Hello from Amazon Linux" > /var/www/html/index.html
+
+############################################
+# Get region using IMDSv2
+############################################
+TOKEN=$(curl -X PUT "http://169.254.169.254/latest/api/token" \
+  -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+
+REGION=$(curl -s \
+  -H "X-aws-ec2-metadata-token: $TOKEN" \
+  http://169.254.169.254/latest/dynamic/instance-identity/document \
+  | jq -r .region)
+
+############################################
+# Install CodeDeploy Agent
+############################################
+cd /tmp
+curl -O https://aws-codedeploy-${REGION}.s3.amazonaws.com/latest/install
+chmod +x install
+
+if ./install auto; then
+  echo "CodeDeploy agent installed"
+
+  if ! $AUTOUPDATE; then
+    echo "Disabling CodeDeploy auto update"
+    sed -i '/@reboot/d' /etc/cron.d/codedeploy-agent-update || true
+    chattr +i /etc/cron.d/codedeploy-agent-update || true
+  fi
+else
+  echo "CodeDeploy installation failed"
+  exit 1
+fi
+
+############################################
+# Start CodeDeploy Agent
+############################################
+systemctl enable codedeploy-agent
+systemctl start codedeploy-agent
